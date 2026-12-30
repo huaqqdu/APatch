@@ -1,0 +1,102 @@
+name: Build APatch (OnePlus 9R arm64 / Android 13)
+
+# Personal fork build: only build one 64-bit (arm64-v8a) APK for the current phone.
+# Target phone: OnePlus 9R (LE2101), Android 13 (API 33), kernel 4.19.x, arm64-v8a.
+# APatch only ships arm64-v8a native code; this workflow builds the release APK,
+# signs it in CI, verifies the ABI / minSdk, and uploads it as a workflow artifact.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-phone.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: jetbrains
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Install Rust toolchain (arm64-v8a only)
+        run: |
+          rustup default stable
+          rustup update stable
+          cargo install cargo-ndk
+          rustup target install aarch64-linux-android
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apd
+          cache-targets: false
+
+      - name: Build release APK (arm64-v8a)
+        run: |
+          echo 'org.gradle.parallel=true' >> gradle.properties
+          echo 'org.gradle.vfs.watch=true' >> gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx2048m' >> gradle.properties
+          echo 'android.native.buildOutput=verbose' >> gradle.properties
+          sed -i 's/org.gradle.configuration-cache=true//g' gradle.properties
+          ./gradlew clean assembleRelease
+
+      - name: Sign release APK (v2)
+        id: sign_app
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_VERSION="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          echo "BUILD_TOOL_VERSION=$BUILD_TOOLS_VERSION" >> "$GITHUB_ENV"
+          KEYSTORE="$RUNNER_TEMP/apatch-personal.jks"
+          PASSWORD="$(openssl rand -hex 16)"
+          keytool -genkeypair -keystore "$KEYSTORE" -storepass "$PASSWORD" -keypass "$PASSWORD" \
+            -alias apatch -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=APatch personal build, O=Personal, C=CN"
+          export KEYSTORE_FILE="$KEYSTORE"
+          export KEY_STORE_PASSWORD="$PASSWORD"
+          export KEY_ALIAS=apatch
+          export KEY_PASSWORD="$PASSWORD"
+          export BUILD_TOOLS_VERSION
+          SIGNED="$(bash .github/scripts/sign_v2_only.sh app/build/outputs/apk/release | tail -n 1)"
+          echo "signed_apk=$SIGNED" >> "$GITHUB_OUTPUT"
+          echo "APK=$SIGNED" >> "$GITHUB_ENV"
+          echo "Signed APK: $SIGNED"
+
+      - name: Verify arm64-v8a and Android 13 compatibility
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/$BUILD_TOOL_VERSION"
+          echo "--- APK badging ---"
+          "$BUILD_TOOLS/aapt" dump badging "$APK" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code)" || true
+          ABIS="$(unzip -Z1 "$APK" | grep '^lib/' | cut -d/ -f2 | sort -u | tr '\n' ' ')"
+          echo "Native ABIs in APK: $ABIS"
+          test "$ABIS" = "arm64-v8a "
+          MIN_SDK="$("$BUILD_TOOLS/aapt" dump badging "$APK" | sed -n "s/^sdkVersion:'\([0-9]*\)'.*/\1/p")"
+          echo "minSdk=$MIN_SDK (phone is API 33)"
+          test -n "$MIN_SDK" && test "$MIN_SDK" -le 33
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK" | head -n 8
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: APatch-OnePlus9R-arm64-v8a-Android13
+          path: ${{ steps.sign_app.outputs.signed_apk }}
+          if-no-files-found: error
